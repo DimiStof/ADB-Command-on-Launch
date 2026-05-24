@@ -22,7 +22,10 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-class AdbViewModel(private val repository: AdbRepository) : ViewModel() {
+class AdbViewModel(
+    private val repository: AdbRepository,
+    private val filesDir: java.io.File
+) : ViewModel() {
 
     var ipAddress = mutableStateOf("")
     var port = mutableStateOf("5555")
@@ -46,29 +49,38 @@ class AdbViewModel(private val repository: AdbRepository) : ViewModel() {
         hasAutoRunExecuted = true
 
         viewModelScope.launch {
-            val saved = repository.getConfig()
-            if (saved != null) {
-                ipAddress.value = saved.ipAddress
-                port.value = saved.port.toString()
-                command.value = saved.command
-                autoRunOnLaunch.value = saved.autoRunOnLaunch
+            try {
+                val saved = repository.getConfig()
+                if (saved != null) {
+                    ipAddress.value = saved.ipAddress
+                    port.value = saved.port.toString()
+                    command.value = saved.command
+                    autoRunOnLaunch.value = saved.autoRunOnLaunch
 
-                appendLog("🔋 Saved Configuration Loaded: ${saved.ipAddress}:${saved.port}")
-                if (saved.autoRunOnLaunch && saved.ipAddress.isNotEmpty()) {
-                    appendLog("⚡ Autostart enabled. Initiating launch execution...")
-                    testAdbConnection(
-                        saved.ipAddress,
-                        saved.port,
-                        saved.command
-                    )
+                    appendLog("🔋 Saved Configuration Loaded: ${saved.ipAddress}:${saved.port}")
+                    if (saved.autoRunOnLaunch && saved.ipAddress.isNotEmpty()) {
+                        appendLog("⚡ Autostart enabled. Initiating launch execution...")
+                        testAdbConnection(
+                            saved.ipAddress,
+                            saved.port,
+                            saved.command
+                        )
+                    }
+                } else {
+                    // Default settings for fresh app
+                    ipAddress.value = "192.168.1.100"
+                    port.value = "5555"
+                    command.value = "getprop ro.product.model"
+                    autoRunOnLaunch.value = true
+                    appendLog("👋 Welcome! Specify a target Android device IP and Port to run ADB commands over TCP/IP.")
                 }
-            } else {
-                // Default settings for fresh app
+            } catch (t: Throwable) {
+                appendLog("⚠️ Database Load Warning: ${t.localizedMessage ?: t.javaClass.simpleName}")
+                // Apply fallback defaults
                 ipAddress.value = "192.168.1.100"
                 port.value = "5555"
                 command.value = "getprop ro.product.model"
                 autoRunOnLaunch.value = true
-                appendLog("👋 Welcome! Specify a target Android device IP and Port to run ADB commands over TCP/IP.")
             }
         }
     }
@@ -94,19 +106,64 @@ class AdbViewModel(private val repository: AdbRepository) : ViewModel() {
             return
         }
 
-        // Save state immediately
+        // Save state immediately with error safety
         viewModelScope.launch {
-            repository.saveConfig(
-                AdbConfig(
-                    ipAddress = ip,
-                    port = portInt,
-                    command = cmd,
-                    autoRunOnLaunch = autoRunOnLaunch.value
+            try {
+                repository.saveConfig(
+                    AdbConfig(
+                        ipAddress = ip,
+                        port = portInt,
+                        command = cmd,
+                        autoRunOnLaunch = autoRunOnLaunch.value
+                    )
                 )
-            )
+            } catch (t: Throwable) {
+                appendLog("⚠️ DB Save Failed: ${t.localizedMessage ?: t.javaClass.simpleName}")
+            }
         }
 
         testAdbConnection(ip, portInt, cmd)
+    }
+
+    private suspend fun getOrCreateKeyPair(): dadb.AdbKeyPair {
+        val privateKeyFile = java.io.File(filesDir, "adbkey")
+        val publicKeyFile = java.io.File(filesDir, "adbkey.pub")
+        return withContext(Dispatchers.IO) {
+            val keyPair: dadb.AdbKeyPair = try {
+                if (privateKeyFile.exists() && publicKeyFile.exists()) {
+                    withContext(Dispatchers.Main) {
+                        appendLog("🔑 Existing secure keypair found.")
+                    }
+                    dadb.AdbKeyPair.read(privateKeyFile, publicKeyFile) as dadb.AdbKeyPair
+                } else {
+                    withContext(Dispatchers.Main) {
+                        appendLog("🔑 RSA Keypair missing. Creating new 2048-bit ADB keys inside target directory...")
+                    }
+                    val pair = dadb.AdbKeyPair.generate(privateKeyFile, publicKeyFile) as dadb.AdbKeyPair
+                    withContext(Dispatchers.Main) {
+                        appendLog("🔑 Keypair generated successfully!")
+                    }
+                    pair
+                }
+            } catch (e: Throwable) {
+                withContext(Dispatchers.Main) {
+                    appendLog("⚠️ Exception initializing keypair: ${e.message}. Generating ephemeral keypair as fallback...")
+                }
+                try {
+                    val tempPrivateFile = java.io.File.createTempFile("temp_adbkey", null, filesDir)
+                    val tempPublicFile = java.io.File(tempPrivateFile.parent, "${tempPrivateFile.name}.pub")
+                    val pair = dadb.AdbKeyPair.generate(tempPrivateFile, tempPublicFile) as dadb.AdbKeyPair
+                    try {
+                        tempPrivateFile.delete()
+                        tempPublicFile.delete()
+                    } catch (ignored: java.lang.Exception) {}
+                    pair
+                } catch (inner: Throwable) {
+                    throw RuntimeException("Strict cryptographic configuration failure", inner)
+                }
+            }
+            keyPair
+        }
     }
 
     private fun testAdbConnection(ip: String, portInt: Int, rawCommand: String) {
@@ -125,8 +182,14 @@ class AdbViewModel(private val repository: AdbRepository) : ViewModel() {
             withContext(Dispatchers.IO) {
                 var tempDadb: Dadb? = null
                 try {
+                    val keyPair = getOrCreateKeyPair()
+                    
+                    withContext(Dispatchers.Main) {
+                        appendLog("📡 Initiating session authentication with RSA keypair...")
+                    }
+                    
                     // We attempt to establish the dadb connection.
-                    tempDadb = Dadb.create(ip, portInt)
+                    tempDadb = Dadb.create(ip, portInt, keyPair)
                     
                     withContext(Dispatchers.Main) {
                         appendLog("🤝 ADB connection established! Negotiating authentication handshake...")
@@ -175,7 +238,7 @@ class AdbViewModel(private val repository: AdbRepository) : ViewModel() {
                         executionStatus.value = "FAILED"
                         saveHistoryFailed(ip, portInt, rawCommand, e)
                     }
-                } catch (e: Exception) {
+                } catch (e: Throwable) {
                     withContext(Dispatchers.Main) {
                         appendLog("❌ Error occurred: ${e.localizedMessage ?: "Unknown system error"}")
                         executionStatus.value = "FAILED"
@@ -184,7 +247,7 @@ class AdbViewModel(private val repository: AdbRepository) : ViewModel() {
                 } finally {
                     try {
                         tempDadb?.close()
-                    } catch (ignored: Exception) {}
+                    } catch (ignored: Throwable) {}
                 }
             }
         }
@@ -192,15 +255,19 @@ class AdbViewModel(private val repository: AdbRepository) : ViewModel() {
 
     private fun saveHistoryFailed(ip: String, portInt: Int, rawCommand: String, e: Throwable) {
         viewModelScope.launch {
-            repository.addHistory(
-                HistoryItem(
-                    ip = ip,
-                    port = portInt,
-                    command = rawCommand,
-                    status = "FAILED",
-                    output = e.localizedMessage ?: e.javaClass.simpleName
+            try {
+                repository.addHistory(
+                    HistoryItem(
+                        ip = ip,
+                        port = portInt,
+                        command = rawCommand,
+                        status = "FAILED",
+                        output = e.localizedMessage ?: e.javaClass.simpleName
+                    )
                 )
-            )
+            } catch (t: Throwable) {
+                appendLog("⚠️ DB Warning: Failed to record failed session state locally.")
+            }
         }
     }
 
@@ -216,17 +283,24 @@ class AdbViewModel(private val repository: AdbRepository) : ViewModel() {
 
     fun clearHistory() {
         viewModelScope.launch {
-            repository.clearHistory()
-            appendLog("🧹 Execution history cleared.")
+            try {
+                repository.clearHistory()
+                appendLog("🧹 Execution history cleared.")
+            } catch (t: Throwable) {
+                appendLog("⚠️ DB Error: Could not clear execution history (${t.localizedMessage ?: t.javaClass.simpleName})")
+            }
         }
     }
 }
 
-class AdbViewModelFactory(private val repository: AdbRepository) : ViewModelProvider.Factory {
+class AdbViewModelFactory(
+    private val repository: AdbRepository,
+    private val filesDir: java.io.File
+) : ViewModelProvider.Factory {
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
         if (modelClass.isAssignableFrom(AdbViewModel::class.java)) {
             @Suppress("UNCHECKED_CAST")
-            return AdbViewModel(repository) as T
+            return AdbViewModel(repository, filesDir) as T
         }
         throw IllegalArgumentException("Unknown ViewModel class")
     }

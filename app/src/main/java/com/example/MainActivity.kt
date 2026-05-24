@@ -97,7 +97,7 @@ class MainActivity : ComponentActivity() {
         // Setup database and repository layers
         val database = AppDatabase.getDatabase(applicationContext)
         val repository = AdbRepository(database)
-        val viewModelFactory = AdbViewModelFactory(repository)
+        val viewModelFactory = AdbViewModelFactory(repository, applicationContext.filesDir)
         val viewModel = ViewModelProvider(this, viewModelFactory)[AdbViewModel::class.java]
 
         setContent {
