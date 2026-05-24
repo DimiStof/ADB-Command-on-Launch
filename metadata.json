@@ -1,0 +1,6 @@
+{
+  "name": "ADB Shell Console",
+  "description": "Execute ADB over TCP/IP commands to remote Android devices directly on launch, with a live terminal output.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
